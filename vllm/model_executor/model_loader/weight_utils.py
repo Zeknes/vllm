@@ -753,6 +753,39 @@ def enable_tqdm(use_tqdm_on_load: bool):
     )
 
 
+def _resolve_np_cache_path(np_folder: str, name: str) -> str:
+    """Resolve a tensor name to a file path confined within np_folder."""
+    if (
+        not isinstance(name, str)
+        or not name
+        or "\x00" in name
+        or "/" in name
+        or "\\" in name
+        or os.sep in name
+        or (os.altsep is not None and os.altsep in name)
+        or os.path.splitdrive(name)[0]
+        or name in (".", "..")
+        or name.lower() == "weight_names.json"
+    ):
+        raise ValueError(f"Invalid tensor name for npcache: {name!r}")
+
+    np_folder_real = os.path.realpath(np_folder)
+    candidate = os.path.join(np_folder_real, name)
+    if os.path.islink(candidate):
+        raise ValueError(
+            f"Tensor name {name!r} must not be a symlink in np cache directory"
+        )
+    param_path = os.path.realpath(candidate)
+    if (
+        os.path.commonpath([np_folder_real, param_path]) != np_folder_real
+        or param_path == np_folder_real
+    ):
+        raise ValueError(
+            f"Tensor name {name!r} resolves to a path that escapes np cache directory"
+        )
+    return param_path
+
+
 def np_cache_weights_iterator(
     model_name_or_path: str,
     cache_dir: str | None,
@@ -767,11 +800,17 @@ def np_cache_weights_iterator(
     # Convert the model weights from torch tensors to numpy arrays for
     # faster loading.
     np_folder = os.path.join(hf_folder, "np")
+    if os.path.islink(np_folder):
+        raise ValueError(f"np cache directory must not be a symlink: {np_folder!r}")
     os.makedirs(np_folder, exist_ok=True)
     weight_names_file = os.path.join(np_folder, "weight_names.json")
     # Use file lock to prevent multiple processes from
     # dumping the same model weights to numpy at the same time.
     with get_lock(model_name_or_path, cache_dir):
+        if os.path.islink(weight_names_file):
+            raise ValueError(
+                f"np cache manifest must not be a symlink: {weight_names_file!r}"
+            )
         if not os.path.exists(weight_names_file):
             weight_names: list[str] = []
             for bin_file in tqdm(
@@ -782,18 +821,18 @@ def np_cache_weights_iterator(
             ):
                 state = torch.load(bin_file, map_location="cpu", weights_only=True)
                 for name, param in state.items():
-                    param_path = os.path.join(np_folder, name)
+                    param_path = _resolve_np_cache_path(np_folder, name)
                     with open(param_path, "wb") as f:
                         np.save(f, param.cpu().detach().numpy())
                     weight_names.append(name)
-            with open(weight_names_file, "w") as f:
+            with atomic_writer(weight_names_file, "w") as f:
                 json.dump(weight_names, f)
 
     with open(weight_names_file) as f:
         weight_names = json.load(f)
 
     for name in weight_names:
-        param_path = os.path.join(np_folder, name)
+        param_path = _resolve_np_cache_path(np_folder, name)
         with open(param_path, "rb") as f:
             param = np.load(f)
         yield name, torch.from_numpy(param)
